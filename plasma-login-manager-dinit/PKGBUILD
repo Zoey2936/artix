@@ -1,5 +1,5 @@
 pkgname=plasma-login-manager-dinit
-pkgver=6.8.3
+pkgver=6.8.4
 pkgrel=1
 arch=(x86_64)
 pkgdesc='Plasma Login Manager, built against dinit + userspawn + elogind + syslog'
@@ -41,7 +41,7 @@ provides=("${pkgname%-dinit}=$pkgver" init-displaymanager)
 conflicts=("${pkgname%-dinit}")
 source=("git+https://invent.kde.org/plasma/${pkgname%-dinit}.git#tag=v$pkgver"
         dinit.patch)
-sha256sums=('a95293144f47e025804760c99e2a4ac8ccaaa13e737d83992252ee8911871eb7'
+sha256sums=('6ed680bf8af846f1fc6788b142d6fecf5c53eaf00d7d4f307af82723566557e7'
             '3636558adc67a90744af803d67a3b3920b9aefdf4e58533a935633fb602a28c8')
 
 prepare() {
