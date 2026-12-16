@@ -22,7 +22,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
-    container: artixlinux/artixlinux:base-devel@sha256:c649542bb6f2a1e9b223c580c23d0a8560dcad82ad491b7d8240f2b843cdf994
+    container: artixlinux/artixlinux:base-devel@sha256:d9073802a5a2df9166c174718d74374c4c0d75c181ce6c41e91992fc4f8f2b5e
     permissions:
       contents: read
     needs: packages
@@ -48,7 +48,7 @@ jobs:
 
   deploy:
     runs-on: ubuntu-latest
-    container: artixlinux/artixlinux:base-devel@sha256:c649542bb6f2a1e9b223c580c23d0a8560dcad82ad491b7d8240f2b843cdf994
+    container: artixlinux/artixlinux:base-devel@sha256:d9073802a5a2df9166c174718d74374c4c0d75c181ce6c41e91992fc4f8f2b5e
     permissions:
       pages: write
       id-token: write
