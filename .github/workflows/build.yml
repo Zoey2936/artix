@@ -68,7 +68,7 @@ jobs:
           printenv GPG_PRIVKEY | gpg --batch --import
           repo-add --sign repo/custom.db.tar.gz repo/*.pkg.tar.zst
           gpg --armor --export | tee repo/zoey2936.asc
-      - uses: actions/upload-pages-artifact@v5.0.0
+      - uses: actions/upload-pages-artifact@v5.0.1
         with:
           path: repo
       - name: wait
