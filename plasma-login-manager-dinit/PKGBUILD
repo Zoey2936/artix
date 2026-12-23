@@ -39,7 +39,7 @@ makedepends=(extra-cmake-modules
 groups=(plasma)
 provides=("${pkgname%-dinit}=$pkgver" init-displaymanager)
 conflicts=("${pkgname%-dinit}")
-source=("git+https://invent.kde.org/plasma/${pkgname%-dinit}.git#tag=v$pkgver"
+source=("git+https://github.com/KDE/${pkgname%-dinit}.git#tag=v$pkgver"
         dinit.patch)
 sha256sums=('6ed680bf8af846f1fc6788b142d6fecf5c53eaf00d7d4f307af82723566557e7'
             '3636558adc67a90744af803d67a3b3920b9aefdf4e58533a935633fb602a28c8')
