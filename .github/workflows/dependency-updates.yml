@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - name: plasma-login-manager-dinit
-            repo: invent.kde.org/plasma/plasma-login-manager
+            repo: github.com/KDE/plasma-login-manager
     steps:
       - uses: actions/checkout@v7.0.1
       - name: update ${{ matrix.name }} version
