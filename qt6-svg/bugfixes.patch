@@ -1,0 +1,182 @@
+diff --git a/src/svg/qsvgfilter.cpp b/src/svg/qsvgfilter.cpp
+index 964f83c0..4c531eaa 100644
+--- a/src/svg/qsvgfilter.cpp
++++ b/src/svg/qsvgfilter.cpp
+@@ -418,8 +418,8 @@ QImage QSvgFeGaussianBlur::apply(const QMap<QString, QImage> &sources, QPainter
+             const QRgb *input = reinterpret_cast<const QRgb *>(tempSource.constBits());
+             QRgb *output = reinterpret_cast<QRgb *>(blurred.bits());
+             std::vector<Values> columnSums(sourceWidth);
+-            int top = 0;
+-            int bottom = 0;
++            int top = -1;
++            int bottom = -1;
+             for (int j = 0; j < sourceHeight; j++) {
+                 while (bottom < qMin(sourceHeight - 1, j + dybottom)) {
+                     ++bottom;
+@@ -433,8 +433,8 @@ QImage QSvgFeGaussianBlur::apply(const QMap<QString, QImage> &sources, QPainter
+                 }
+ 
+                 Values sum;
+-                int left = 0;
+-                int right = 0;
++                int left = -1;
++                int right = -1;
+                 for (int i = 0; i < sourceWidth; i++) {
+                     while (right < qMin(sourceWidth - 1, i + dxright))
+                         sum += columnSums[++right];
+diff --git a/src/svg/qsvghandler.cpp b/src/svg/qsvghandler.cpp
+index 9a736001..31824d70 100644
+--- a/src/svg/qsvghandler.cpp
++++ b/src/svg/qsvghandler.cpp
+@@ -2027,6 +2027,8 @@ static void parseBaseGradient(const QXmlStreamAttributes &attributes,
+                               QSvgHandler *handler)
+ {
+     QStringView linkId                 = attributes.value(QLatin1String("xlink:href"));
++    if (linkId.isEmpty())
++        linkId = attributes.value(QLatin1String("href"));
+     const QStringView trans            = attributes.value(QLatin1String("gradientTransform"));
+     const QStringView spread           = attributes.value(QLatin1String("spreadMethod"));
+     const QStringView units            = attributes.value(QLatin1String("gradientUnits"));
+diff --git a/src/svg/qsvgnode.cpp b/src/svg/qsvgnode.cpp
+index f4ec83c5..40d9022b 100644
+--- a/src/svg/qsvgnode.cpp
++++ b/src/svg/qsvgnode.cpp
+@@ -40,6 +40,12 @@ QSvgNode::~QSvgNode()
+ 
+ }
+ 
++static QTransform deviceScale(const QPainter *p)
++{
++    const qreal devicePixelRatio = p->device()->devicePixelRatio();
++    return QTransform::fromScale(devicePixelRatio, devicePixelRatio);
++}
++
+ void QSvgNode::draw(QPainter *p, QSvgExtraStates &states)
+ {
+ #ifndef QT_NO_DEBUG
+@@ -59,12 +65,13 @@ void QSvgNode::draw(QPainter *p, QSvgExtraStates &states)
+ 
+         applyStyle(p, states);
+         applyAnimatedStyle(p, states);
++        const QTransform worldTransform = p->transform();
+         QSvgNode *maskNode = this->hasMask() ? states.doc()->namedNode(this->maskId()) : nullptr;
+         QSvgFilterContainer *filterNode = this->hasFilter()
+                 ? static_cast<QSvgFilterContainer *>(states.doc()->namedNode(this->filterId()))
+                 : nullptr;
+         if (filterNode && filterNode->type() == QSvgNode::Filter && filterNode->supported()) {
+-            QTransform xf = p->transform();
++            QTransform xf = worldTransform * deviceScale(p);
+             p->resetTransform();
+             QRectF localRect = internalBounds(p, states);
+             QRectF boundsRect = xf.mapRect(filterNode->filterRegion(localRect));
+@@ -79,13 +86,15 @@ void QSvgNode::draw(QPainter *p, QSvgExtraStates &states)
+                 applyMaskToBuffer(&proxy, mask);
+             }
+             applyBufferToCanvas(p, proxy);
+-
++            p->setTransform(worldTransform);
+         } else if (maskNode && maskNode->type() == QSvgNode::Mask) {
++            p->setTransform(worldTransform * deviceScale(p));
+             QRectF boundsRect;
+             QImage mask = static_cast<QSvgMask*>(maskNode)->createMask(p, states, this, &boundsRect);
+             drawWithMask(p, states, mask, boundsRect.toRect());
++            p->setTransform(worldTransform);
+         } else if (!qFuzzyCompare(p->opacity(), qreal(1.0)) && requiresGroupRendering()) {
+-            QTransform xf = p->transform();
++            QTransform xf = worldTransform * deviceScale(p);
+             p->resetTransform();
+ 
+             QRectF localRect = decoratedInternalBounds(p, states);
+@@ -100,6 +109,7 @@ void QSvgNode::draw(QPainter *p, QSvgExtraStates &states)
+ 
+             QImage proxy = drawIntoBuffer(p, states, bufferRect);
+             applyBufferToCanvas(p, proxy);
++            p->setTransform(worldTransform);
+         } else {
+             if (separateFillStroke(p, states))
+                 fillThenStroke(p, states);
+@@ -147,11 +157,7 @@ void QSvgNode::drawWithMask(QPainter *p, QSvgExtraStates &states, const QImage &
+     if (proxy.isNull())
+         return;
+     applyMaskToBuffer(&proxy, mask);
+-
+-    p->save();
+-    p->resetTransform();
+-    p->drawImage(boundsRect, proxy);
+-    p->restore();
++    applyBufferToCanvas(p, proxy);
+ }
+ 
+ QImage QSvgNode::drawIntoBuffer(QPainter *p, QSvgExtraStates &states, const QRect &boundsRect)
+@@ -191,6 +197,7 @@ void QSvgNode::applyBufferToCanvas(QPainter *p, const QImage &proxy) const
+ {
+     QTransform xf = p->transform();
+     p->resetTransform();
++    p->setTransform(deviceScale(p).inverted());
+     p->drawImage(QRect(proxy.offset(), proxy.size()), proxy);
+     p->setTransform(xf);
+ }
+@@ -553,10 +560,10 @@ QRect QSvgNode::visiblePart(const QPainter *p, const QRect &rect, qreal margin)
+         return rect;
+     }
+ 
+-    const qreal scale = type == QInternal::Widget ? 1 : device->devicePixelRatio();
+-    QRectF visible(0, 0, device->width() / scale, device->height() / scale);
++    const qreal scale = type == QInternal::Widget ? device->devicePixelRatio() : 1;
++    QRectF visible(0, 0, device->width() * scale, device->height() * scale);
+     if (p->hasClipping())
+-        visible &= p->clipBoundingRect();
++        visible &= deviceScale(p).mapRect(p->clipBoundingRect());
+     visible.adjust(-margin - 1, -margin - 1, margin + 1, margin + 1);
+     return QSvgUtils::toAlignedRect(visible & QRectF(rect));
+ }
+diff --git a/src/svg/qsvgstructure.cpp b/src/svg/qsvgstructure.cpp
+index 905055ba..ab51ca08 100644
+--- a/src/svg/qsvgstructure.cpp
++++ b/src/svg/qsvgstructure.cpp
+@@ -814,7 +814,7 @@ QImage QSvgMask::createMask(QPainter *p, QSvgExtraStates &states, const QRectF &
+     QImage mask;
+     if (imageBound.isEmpty())
+         return mask;
+-    if (!QImageIOHandler::allocateImage(imageBound.size(), QImage::Format_RGBA8888, &mask)) {
++    if (!QImageIOHandler::allocateImage(imageBound.size(), QImage::Format_ARGB32_Premultiplied, &mask)) {
+         qCWarning(lcSvgDraw) << "The requested mask size is too big, ignoring";
+         return mask;
+     }
+@@ -870,10 +870,10 @@ QImage QSvgMask::createMask(QPainter *p, QSvgExtraStates &states, const QRectF &
+     for (int i=0; i < mask.height(); i++) {
+         QRgb *line = reinterpret_cast<QRgb *>(mask.scanLine(i));
+         for (int j=0; j < imageBound.width(); j++) {
+-            const qreal rC = 0.2125, gC = 0.7154, bC = 0.0721; //luminanceToAlpha times alpha following SVG 1.1
++            const uint rC = 13926, gC = 46885, bC = 4725; //luminanceToAlpha following SVG 1.1, times 65536
+             int alpha = 255;
+             if (line[j] != 0)
+-                alpha -= (qRed(line[j]) * rC + qGreen(line[j]) * gC + qBlue(line[j]) * bC) * qAlpha(line[j])/255.;
++                alpha -= (qRed(line[j]) * rC + qGreen(line[j]) * gC + qBlue(line[j]) * bC + 0xffff) >> 16;
+             line[j] = qRgba(0, 0, 0, alpha);
+         }
+     }
+diff --git a/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp b/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp
+index 9441e45e..392bd148 100644
+--- a/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp
++++ b/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp
+@@ -2050,7 +2050,7 @@ void tst_QSvgRenderer::testMaskElement()
+     image.fill(Qt::transparent);
+     QImage refImage(240, 240, QImage::Format_ARGB32_Premultiplied);
+     refImage.fill(Qt::transparent);
+-    QImage refMask(240, 240, QImage::QImage::Format_RGBA8888);
++    QImage refMask(240, 240, QImage::Format_ARGB32_Premultiplied);
+ 
+     QPainter p;
+     p.begin(&image);
+@@ -2071,8 +2071,8 @@ void tst_QSvgRenderer::testMaskElement()
+     for (int i=0; i < refMask.height(); i++) {
+         QRgb *line = reinterpret_cast<QRgb *>(refMask.scanLine(i));
+         for (int j=0; j < refMask.width(); j++) {
+-            const qreal rC = 0.2125, gC = 0.7154, bC = 0.0721; //luminanceToAlpha following SVG 1.1
+-            int alpha = 255 - (qRed(line[j]) * rC + qGreen(line[j]) * gC + qBlue(line[j]) * bC) * qAlpha(line[j])/255.;
++            const uint rC = 13926, gC = 46885, bC = 4725; //luminanceToAlpha following SVG 1.1, times 65536
++            uint alpha = 255 - ((qRed(line[j]) * rC + qGreen(line[j]) * gC + qBlue(line[j]) * bC + 0xffff) >> 16);
+             line[j] = qRgba(0, 0, 0, alpha);
+         }
+     }

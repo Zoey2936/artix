@@ -1,0 +1,578 @@
+diff --git a/src/svg/qsvgfilter.cpp b/src/svg/qsvgfilter.cpp
+index 187145b2..964f83c0 100644
+--- a/src/svg/qsvgfilter.cpp
++++ b/src/svg/qsvgfilter.cpp
+@@ -12,10 +12,10 @@
+ 
+ #include <QLoggingCategory>
+ #include <QtGui/qimageiohandler.h>
+-#include <QtGui/qimagereader.h>
+ #include <QVector4D>
+ 
+-#include <memory>
++#include <algorithm>
++#include <vector>
+ 
+ QT_BEGIN_NAMESPACE
+ 
+@@ -64,11 +64,20 @@ QRectF QSvgFeFilterPrimitive::localSubRegion(const QRectF &itemBounds, const QRe
+     return clipRect;
+ }
+ 
+-QRectF QSvgFeFilterPrimitive::globalSubRegion(QPainter *p,
+-                                              const QRectF &itemBounds, const QRectF &filterBounds,
+-                                              QtSvg::UnitTypes primitiveUnits, QtSvg::UnitTypes filterUnits) const
++static QRect clippedRegion(const QRect &region, const QRect &clip)
+ {
+-    return p->transform().mapRect(localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits));
++    return region & (region.intersects(clip) ? clip : QRect(region.topLeft(), QSize(1, 1)));
++}
++
++QRect QSvgFeFilterPrimitive::globalSubRegion(const QMap<QString, QImage> &sources, QPainter *p,
++                                             const QRectF &itemBounds, const QRectF &filterBounds,
++                                             QtSvg::UnitTypes primitiveUnits,
++                                             QtSvg::UnitTypes filterUnits) const
++{
++    const QRectF localRect = localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits);
++    const QImage source = sources[u"SourceGraphic"_s];
++    return clippedRegion(p->transform().mapRect(localRect).toRect(),
++                         QRect(source.offset(), source.size()).adjusted(-1, -1, 1, 1));
+ }
+ 
+ void QSvgFeFilterPrimitive::clipToTransformedBounds(QImage *buffer, QPainter *p, const QRectF &localRect) const
+@@ -178,7 +187,7 @@ QImage QSvgFeColorMatrix::apply(const QMap<QString, QImage> &sources, QPainter *
+         return QImage();
+     QImage source = sources[m_input];
+ 
+-    QRect clipRectGlob = globalSubRegion(p, itemBounds, filterBounds, primitiveUnits, filterUnits).toRect();
++    QRect clipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds, primitiveUnits, filterUnits);
+     if (clipRectGlob.isEmpty())
+         return QImage();
+ 
+@@ -266,13 +275,6 @@ public:
+         return *this;
+     }
+ 
+-    ColorValues operator+(const ColorValues &other)
+-    {
+-        ColorValues result(*this);
+-        result+=(other);
+-        return result;
+-    }
+-
+     ColorValues &operator-=(const ColorValues &other)
+     {
+         b -= other.b;
+@@ -282,27 +284,12 @@ public:
+         return *this;
+     }
+ 
+-    ColorValues operator-(const ColorValues &other)
+-    {
+-        ColorValues result(*this);
+-        result -= other;
+-        return result;
+-    }
+-
+-    ColorValues operator/=(uint64_t div)
+-    {
+-        // This does neither avoid nor handle division by zero. It
+-        // relies on the calling code to never pass a zero value.
+-        b /= div;
+-        g /= div;
+-        r /= div;
+-        a /= div;
+-        return *this;
+-    }
++    static constexpr int shift = 55;
+ 
+-    QRgb toRgb()
++    QRgb toRgb(uint64_t reciprocal) const
+     {
+-        return qRgba(r, g, b, a);
++        return qRgba((r * reciprocal) >> shift, (g * reciprocal) >> shift,
++                     (b * reciprocal) >> shift, (a * reciprocal) >> shift);
+     }
+ 
+ private:
+@@ -312,6 +299,37 @@ private:
+     uint64_t a = 0;
+ };
+ 
++struct GrayValue {
++    GrayValue(QRgb rgb = 0) : v(qAlpha(rgb)) {}
++    void operator+=(GrayValue other) { v += other.v; }
++    void operator-=(GrayValue other) { v -= other.v; }
++    QRgb toRgb(uint64_t reciprocal) const
++    {
++        return QRgb((v * reciprocal) >> ColorValues::shift) * 0x01010101u;
++    }
++
++    uint64_t v;
++};
++
++static QImage transformedCopy(const QImage &source, const QTransform &transform, const QRect &rect,
++                              QPainter::RenderHints hints)
++{
++    QImage result;
++    if (transform.type() <= QTransform::TxTranslate) {
++        const QPointF shift(transform.dx(), transform.dy());
++        result = source.copy(QRect(-(source.offset() - rect.topLeft() + shift).toPoint(), rect.size()));
++    } else if (QImageIOHandler::allocateImage(rect.size(), source.format(), &result)) {
++        result.fill(Qt::transparent);
++        QPainter painter(&result);
++        painter.setRenderHints(hints);
++        painter.translate(-rect.topLeft());
++        painter.setTransform(transform, true);
++        painter.drawImage(source.offset(), source);
++    }
++    result.setOffset(rect.topLeft());
++    return result;
++}
++
+ QImage QSvgFeGaussianBlur::apply(const QMap<QString, QImage> &sources, QPainter *p,
+                                  const QRectF &itemBounds, const QRectF &filterBounds,
+                                  QtSvg::UnitTypes primitiveUnits, QtSvg::UnitTypes filterUnits) const
+@@ -334,49 +352,38 @@ QImage QSvgFeGaussianBlur::apply(const QMap<QString, QImage> &sources, QPainter
+         sigma_y *= itemBounds.height();
+     }
+ 
++    const qreal reduction = qMax(1., std::exp2(std::floor(std::log2(qMin(sigma_x, sigma_y) / 4))));
+     constexpr double sd = 3. * M_SQRT1_2 / M_2_SQRTPI; // 3 * sqrt(2 * pi) / 4
+-    const int dx = floor(sigma_x * sd + 0.5);
+-    const int dy = floor(sigma_y * sd + 0.5);
++    const int dx = floor(sigma_x / reduction * sd + 0.5);
++    const int dy = floor(sigma_y / reduction * sd + 0.5);
+ 
+-    const QTransform scaleXr = QTransform::fromScale(scaleX, scaleY);
++    const QTransform scaleXr = QTransform::fromScale(scaleX / reduction, scaleY / reduction);
+     const QTransform restXr = scaleXr.inverted() * p->transform();
+ 
+-    QRect clipRectGlob = scaleXr.mapRect(localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits)).toRect();
++    const QRect trueClipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds,
++                                                   primitiveUnits, filterUnits);
++    const QRectF scaledRegion = scaleXr.mapRect(localSubRegion(itemBounds, filterBounds,
++                                                               primitiveUnits, filterUnits));
++    QRect clipRectGlob = reduction > 1 ? scaledRegion.toAlignedRect() : scaledRegion.toRect();
++    const QRectF visibleRect = trueClipRectGlob.adjusted(-1, -1, 1, 1);
++    clipRectGlob = clippedRegion(clipRectGlob, restXr.inverted().mapRect(visibleRect).toAlignedRect());
+     if (clipRectGlob.isEmpty())
+         return QImage();
+ 
+-    constexpr auto warningMessage = "The requested filter buffer is too big, ignoring"_L1;
+-    QImage tempSource;
+-    if (!QImageIOHandler::allocateImage(clipRectGlob.size(), QImage::Format_ARGB32_Premultiplied, &tempSource)) {
+-        qCWarning(lcSvgDraw) << warningMessage;
++    QImage blurred;
++    if (!QImageIOHandler::allocateImage(clipRectGlob.size(), QImage::Format_ARGB32_Premultiplied, &blurred)) {
++        qCWarning(lcSvgDraw) << "The requested filter buffer is too big, ignoring";
+         return QImage();
+     }
+-    tempSource.setOffset(clipRectGlob.topLeft());
+-    tempSource.fill(Qt::transparent);
+-    QPainter copyPainter(&tempSource);
+-    copyPainter.translate(-tempSource.offset());
+-    copyPainter.setTransform(restXr.inverted(), true);
+-    copyPainter.drawImage(source.offset(), source);
+-    copyPainter.end();
+-
+-    const qint64 bufferSize = qint64(tempSource.width()) * tempSource.height();
+-    if (const int allocationLimitMb = QImageReader::allocationLimit()) {
+-        // Allocation limit in bytes
+-        const qint64 allocationLimit = qint64(allocationLimitMb) << 20;
+-        // Buffer size in bytes including the size of ColorValues.
+-        const qint64 bufferSizeBytes = qint64(bufferSize) * sizeof(ColorValues);
+-        if (bufferSizeBytes > allocationLimit) {
+-            qCWarning(lcSvgDraw) << warningMessage;
+-            return QImage();
+-        }
+-    }
+-
+-    { // start a scope to reduce the allocation's lifetime
+-        const auto buffer = std::make_unique<ColorValues[]>(bufferSize);
++    blurred.setOffset(clipRectGlob.topLeft());
++    QPainter::RenderHints hints;
++    hints.setFlag(QPainter::SmoothPixmapTransform, reduction > 1);
++    QImage tempSource = transformedCopy(source, restXr.inverted(), clipRectGlob, hints);
+ 
++    const auto blur = [&](auto zero) {
++        using Values = decltype(zero);
+         const int sourceHeight = tempSource.height();
+         const int sourceWidth = tempSource.width();
+-        QRgb *rawImage = reinterpret_cast<QRgb *>(tempSource.bits());
+ 
+         // https://www.w3.org/TR/SVG11/filters.html#feGaussianBlurElement:
+         // Three successive box-blurs build a piece-wise quadratic convolution kernel,
+@@ -406,55 +413,50 @@ QImage QSvgFeGaussianBlur::apply(const QMap<QString, QImage> &sources, QPainter
+             const auto [dxleft, dxright] = adjustD(dx, m);
+             const auto [dytop, dybottom] = adjustD(dy, m);
+ 
+-            // Generating the partial sum of color values from the top left corner
+-            // These sums can be combined to yield the partial sum of any rectangular subregion
++            const uint64_t area = uint64_t(dxleft + dxright) * uint64_t(dytop + dybottom);
++            const uint64_t reciprocal = (uint64_t(1) << ColorValues::shift) / area + 1;
++            const QRgb *input = reinterpret_cast<const QRgb *>(tempSource.constBits());
++            QRgb *output = reinterpret_cast<QRgb *>(blurred.bits());
++            std::vector<Values> columnSums(sourceWidth);
++            int top = 0;
++            int bottom = 0;
+             for (int j = 0; j < sourceHeight; j++) {
+-                for (int i = 0; i < sourceWidth; i++) {
+-                    ColorValues colorValues(rawImage[i + j * sourceWidth]);
+-                    if (i > 0)
+-                        colorValues += buffer[(i - 1) + j * sourceWidth];
+-                    if (j > 0)
+-                        colorValues += buffer[i + (j - 1) * sourceWidth];
+-                    if (i > 0 && j > 0)
+-                        colorValues -= buffer[(i - 1) + (j - 1) * sourceWidth];
+-                    buffer[i + j * sourceWidth] = colorValues;
++                while (bottom < qMin(sourceHeight - 1, j + dybottom)) {
++                    ++bottom;
++                    for (int i = 0; i < sourceWidth; i++)
++                        columnSums[i] += Values(input[i + bottom * sourceWidth]);
++                }
++                while (top < j - dytop) {
++                    ++top;
++                    for (int i = 0; i < sourceWidth; i++)
++                        columnSums[i] -= Values(input[i + top * sourceWidth]);
+                 }
+-            }
+ 
+-            for (int j = 0; j < sourceHeight; j++) {
+-                const int j1 = qMax(0, j - dytop);
+-                const int j2 = qMin(sourceHeight - 1, j + dybottom);
++                Values sum;
++                int left = 0;
++                int right = 0;
+                 for (int i = 0; i < sourceWidth; i++) {
+-                    const int i1 = qMax(0, i - dxleft);
+-                    const int i2 = qMin(sourceWidth - 1, i + dxright);
+-                    ColorValues colorValues =   buffer[i2 + j2 * sourceWidth]
+-                                              - buffer[i1 + j2 * sourceWidth]
+-                                              - buffer[i2 + j1 * sourceWidth]
+-                                              + buffer[i1 + j1 * sourceWidth];
+-                    colorValues /= uint64_t(dxleft + dxright) * uint64_t(dytop + dybottom);
+-                    rawImage[i + j * sourceWidth] = colorValues.toRgb();
++                    while (right < qMin(sourceWidth - 1, i + dxright))
++                        sum += columnSums[++right];
++                    while (left < i - dxleft)
++                        sum -= columnSums[++left];
++                    output[i + j * sourceWidth] = sum.toRgb(reciprocal);
+                 }
+             }
++            tempSource.swap(blurred);
+         }
+-    }
+-
+-    QRectF trueClipRectGlob = globalSubRegion(p, itemBounds, filterBounds, primitiveUnits, filterUnits);
++    };
+ 
+-    QImage result;
+-    if (!QImageIOHandler::allocateImage(trueClipRectGlob.toRect().size(), QImage::Format_ARGB32_Premultiplied, &result)) {
+-        qCWarning(lcSvgDraw) << warningMessage;
+-        return QImage();
++    const QRgb *pixels = reinterpret_cast<const QRgb *>(tempSource.constBits());
++    if (std::all_of(pixels, pixels + tempSource.sizeInBytes() / sizeof(QRgb),
++                    [](QRgb rgb) { return rgb == qAlpha(rgb) * 0x01010101u; })) {
++        blur(GrayValue());
++    } else {
++        blur(ColorValues());
+     }
+-    result.setOffset(trueClipRectGlob.toRect().topLeft());
+-    result.fill(Qt::transparent);
+-    QPainter transformPainter(&result);
+-    transformPainter.setRenderHint(QPainter::Antialiasing, true);
+-
+-    transformPainter.translate(-result.offset());
+-    transformPainter.setTransform(restXr, true);
+-    transformPainter.drawImage(clipRectGlob.topLeft(), tempSource);
+-    transformPainter.end();
+ 
++    QImage result = transformedCopy(tempSource, restXr, trueClipRectGlob,
++                                    hints | QPainter::Antialiasing);
+     clipToTransformedBounds(&result, p, localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits));
+     return result;
+ }
+@@ -486,7 +488,7 @@ QImage QSvgFeOffset::apply(const QMap<QString, QImage> &sources, QPainter *p,
+     const QImage &source = sources[m_input];
+ 
+     QRectF clipRect = localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits);
+-    QRect clipRectGlob = p->transform().mapRect(clipRect).toRect();
++    QRect clipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds, primitiveUnits, filterUnits);
+ 
+     QPoint offset(m_dx, m_dy);
+     if (primitiveUnits == QtSvg::UnitTypes::objectBoundingBox) {
+@@ -544,7 +546,7 @@ QImage QSvgFeMerge::apply(const QMap<QString, QImage> &sources, QPainter *p,
+     }
+ 
+     QRectF clipRect = localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits);
+-    QRect clipRectGlob = p->transform().mapRect(clipRect).toRect();
++    QRect clipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds, primitiveUnits, filterUnits);
+     if (clipRectGlob.isEmpty())
+         return QImage();
+ 
+@@ -632,7 +634,7 @@ QImage QSvgFeComposite::apply(const QMap<QString, QImage> &sources, QPainter *p,
+     Q_ASSERT(source2.depth() == 32);
+ 
+     QRectF clipRect = localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits);
+-    QRect clipRectGlob = p->transform().mapRect(clipRect).toRect();
++    QRect clipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds, primitiveUnits, filterUnits);
+ 
+     if (clipRectGlob.isEmpty())
+         return QImage();
+@@ -758,13 +760,13 @@ QSvgNode::Type QSvgFeFlood::type() const
+     return QSvgNode::FeFlood;
+ }
+ 
+-QImage QSvgFeFlood::apply(const QMap<QString, QImage> &,
++QImage QSvgFeFlood::apply(const QMap<QString, QImage> &sources,
+                           QPainter *p, const QRectF &itemBounds, const QRectF &filterBounds,
+                           QtSvg::UnitTypes primitiveUnits, QtSvg::UnitTypes filterUnits) const
+ {
+ 
+     QRectF clipRect = localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits);
+-    QRect clipRectGlob = p->transform().mapRect(clipRect).toRect();
++    QRect clipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds, primitiveUnits, filterUnits);
+ 
+     QImage result;
+     if (!QImageIOHandler::allocateImage(clipRectGlob.size(), QImage::Format_ARGB32_Premultiplied, &result)) {
+@@ -809,7 +811,7 @@ QImage QSvgFeBlend::apply(const QMap<QString, QImage> &sources, QPainter *p,
+     Q_ASSERT(source2.depth() == 32);
+ 
+     QRectF clipRect = localSubRegion(itemBounds, filterBounds, primitiveUnits, filterUnits);
+-    QRect clipRectGlob = p->transform().mapRect(clipRect).toRect();
++    QRect clipRectGlob = globalSubRegion(sources, p, itemBounds, filterBounds, primitiveUnits, filterUnits);
+ 
+     QImage result;
+     if (!QImageIOHandler::allocateImage(clipRectGlob.size(), QImage::Format_ARGB32_Premultiplied, &result)) {
+diff --git a/src/svg/qsvgfilter_p.h b/src/svg/qsvgfilter_p.h
+index 9259ff60..d647dcc6 100644
+--- a/src/svg/qsvgfilter_p.h
++++ b/src/svg/qsvgfilter_p.h
+@@ -39,9 +39,9 @@ public:
+     QRectF internalBounds(QPainter *, QSvgExtraStates &) const override { return QRectF(); }
+     QRectF localSubRegion(const QRectF &itemBounds, const QRectF &filterBounds,
+                           QtSvg::UnitTypes primitiveUnits, QtSvg::UnitTypes filterUnits) const;
+-    QRectF globalSubRegion(QPainter *p,
+-                           const QRectF &itemBounds, const QRectF &filterBounds,
+-                           QtSvg::UnitTypes primitiveUnits, QtSvg::UnitTypes filterUnits) const;
++    QRect globalSubRegion(const QMap<QString, QImage> &sources, QPainter *p,
++                          const QRectF &itemBounds, const QRectF &filterBounds,
++                          QtSvg::UnitTypes primitiveUnits, QtSvg::UnitTypes filterUnits) const;
+     void clipToTransformedBounds(QImage *buffer, QPainter *p, const QRectF &localRect) const;
+     virtual QImage apply(const QMap<QString, QImage> &sources,
+                          QPainter *p, const QRectF &itemBounds, const QRectF &filterBounds,
+diff --git a/src/svg/qsvgnode.cpp b/src/svg/qsvgnode.cpp
+index dd6b58ae..f4ec83c5 100644
+--- a/src/svg/qsvgnode.cpp
++++ b/src/svg/qsvgnode.cpp
+@@ -67,13 +67,14 @@ void QSvgNode::draw(QPainter *p, QSvgExtraStates &states)
+             QTransform xf = p->transform();
+             p->resetTransform();
+             QRectF localRect = internalBounds(p, states);
+-            p->setTransform(xf);
+             QRectF boundsRect = xf.mapRect(filterNode->filterRegion(localRect));
+-            QImage proxy = drawIntoBuffer(p, states, boundsRect.toRect());
++            const QRect bufferRect = visiblePart(p, boundsRect.toRect(),
++                                                 filterNode->sourceMargin(xf, localRect));
++            p->setTransform(xf);
++            QImage proxy = drawIntoBuffer(p, states, bufferRect);
+             proxy = filterNode->applyFilter(proxy, p, localRect);
+-            if (maskNode && maskNode->type() == QSvgNode::Mask) {
++            if (maskNode && maskNode->type() == QSvgNode::Mask && !proxy.isNull()) {
+                 boundsRect = QRectF(proxy.offset(), proxy.size());
+-                localRect = p->transform().inverted().mapRect(boundsRect);
+                 QImage mask = static_cast<QSvgMask*>(maskNode)->createMask(p, states, localRect, &boundsRect);
+                 applyMaskToBuffer(&proxy, mask);
+             }
+@@ -93,10 +94,11 @@ void QSvgNode::draw(QPainter *p, QSvgExtraStates &states)
+             const qreal deltaX = boundsRect.width() * 0.1;
+             const qreal deltaY = boundsRect.height() * 0.1;
+             boundsRect = boundsRect.adjusted(-deltaX, -deltaY, deltaX, deltaY);
++            const QRect bufferRect = visiblePart(p, QSvgUtils::toAlignedRect(boundsRect));
+ 
+             p->setTransform(xf);
+ 
+-            QImage proxy = drawIntoBuffer(p, states, QSvgUtils::toAlignedRect(boundsRect));
++            QImage proxy = drawIntoBuffer(p, states, bufferRect);
+             applyBufferToCanvas(p, proxy);
+         } else {
+             if (separateFillStroke(p, states))
+@@ -155,6 +157,8 @@ void QSvgNode::drawWithMask(QPainter *p, QSvgExtraStates &states, const QImage &
+ QImage QSvgNode::drawIntoBuffer(QPainter *p, QSvgExtraStates &states, const QRect &boundsRect)
+ {
+     QImage proxy;
++    if (boundsRect.isEmpty())
++        return proxy;
+     if (!QImageIOHandler::allocateImage(boundsRect.size(), QImage::Format_ARGB32_Premultiplied, &proxy)) {
+         qCWarning(lcSvgDraw) << "The requested buffer size is too big, ignoring";
+         return proxy;
+@@ -540,6 +544,23 @@ qreal QSvgNode::strokeWidth(QPainter *p)
+     return pen.widthF();
+ }
+ 
++QRect QSvgNode::visiblePart(const QPainter *p, const QRect &rect, qreal margin)
++{
++    const QPaintDevice *device = p->device();
++    const int type = device->devType();
++    if (type != QInternal::Widget && type != QInternal::Pixmap
++        && type != QInternal::Image && type != QInternal::OpenGL) {
++        return rect;
++    }
++
++    const qreal scale = type == QInternal::Widget ? 1 : device->devicePixelRatio();
++    QRectF visible(0, 0, device->width() / scale, device->height() / scale);
++    if (p->hasClipping())
++        visible &= p->clipBoundingRect();
++    visible.adjust(-margin - 1, -margin - 1, margin + 1, margin + 1);
++    return QSvgUtils::toAlignedRect(visible & QRectF(rect));
++}
++
+ void QSvgNode::initPainter(QPainter *p)
+ {
+     QPen pen(Qt::NoBrush, 1, Qt::SolidLine, Qt::FlatCap, Qt::SvgMiterJoin);
+diff --git a/src/svg/qsvgnode_p.h b/src/svg/qsvgnode_p.h
+index 4a0c6d5d..9015e314 100644
+--- a/src/svg/qsvgnode_p.h
++++ b/src/svg/qsvgnode_p.h
+@@ -179,6 +179,7 @@ protected:
+     QRectF filterRegion(const QSvgDocument *doc, QRectF bounds) const;
+ 
+     static qreal strokeWidth(QPainter *p);
++    static QRect visiblePart(const QPainter *p, const QRect &rect, qreal margin = 0);
+     static void initPainter(QPainter *p);
+ 
+     enum BoundsMode {
+diff --git a/src/svg/qsvgstructure.cpp b/src/svg/qsvgstructure.cpp
+index e6efc7b3..905055ba 100644
+--- a/src/svg/qsvgstructure.cpp
++++ b/src/svg/qsvgstructure.cpp
+@@ -482,6 +482,7 @@ QImage QSvgFilterContainer::applyFilter(const QImage &buffer, QPainter *p, const
+ {
+     QRectF localFilterRegion = m_rect.resolveRelativeLengths(bounds, m_filterUnits);
+     QRect globalFilterRegion = p->transform().mapRect(localFilterRegion).toRect();
++    globalFilterRegion &= QRect(buffer.offset(), buffer.size());
+     QRect globalFilterRegionRel = globalFilterRegion.translated(-buffer.offset());
+ 
+     if (globalFilterRegionRel.isEmpty())
+@@ -492,7 +493,7 @@ QImage QSvgFilterContainer::applyFilter(const QImage &buffer, QPainter *p, const
+         qCWarning(lcSvgDraw) << "The requested filter is too big, ignoring";
+         return buffer;
+     }
+-    proxy = buffer.copy(globalFilterRegionRel);
++    proxy = globalFilterRegionRel == buffer.rect() ? buffer : buffer.copy(globalFilterRegionRel);
+     proxy.setOffset(globalFilterRegion.topLeft());
+     if (proxy.isNull())
+         return buffer;
+@@ -548,6 +549,27 @@ QRectF QSvgFilterContainer::filterRegion(const QRectF &itemBounds) const
+     return m_rect.resolveRelativeLengths(itemBounds, m_filterUnits);
+ }
+ 
++qreal QSvgFilterContainer::sourceMargin(const QTransform &transform, const QRectF &itemBounds) const
++{
++    if (!transform.isAffine())
++        return std::numeric_limits<int>::max();
++
++    QSizeF reach(0, 0);
++    for (const auto &node : renderers()) {
++        if (node->type() == FeGaussianblur) {
++            const auto *blur = static_cast<const QSvgFeGaussianBlur *>(node.get());
++            reach += 3 * QSizeF(blur->stdDeviationX(), blur->stdDeviationY());
++        } else if (node->type() == FeOffset) {
++            const auto *offset = static_cast<const QSvgFeOffset *>(node.get());
++            reach += QSizeF(qAbs(offset->dx()), qAbs(offset->dy()));
++        }
++    }
++    if (m_primitiveUnits == QtSvg::UnitTypes::objectBoundingBox)
++        reach = QSizeF(reach.width() * itemBounds.width(), reach.height() * itemBounds.height());
++    reach = transform.mapRect(QRectF(QPointF(), reach)).size();
++    return qMax(reach.width(), reach.height()) + 5 * renderers().size();
++}
++
+ QSvgNode::Type QSvgFilterContainer::type() const
+ {
+     return Filter;
+@@ -779,7 +801,7 @@ QImage QSvgMask::createMask(QPainter *p, QSvgExtraStates &states, QSvgNode *targ
+     QTransform t = p->transform();
+     p->resetTransform();
+     QRectF basicRect = targetNode->internalBounds(p, states);
+-    *globalRect = t.mapRect(basicRect);
++    *globalRect = visiblePart(p, t.mapRect(basicRect).toAlignedRect()).toRectF();
+     p->setTransform(t);
+     return createMask(p, states, basicRect, globalRect);
+ }
+@@ -790,6 +812,8 @@ QImage QSvgMask::createMask(QPainter *p, QSvgExtraStates &states, const QRectF &
+     *globalRect = imageBound.toRectF();
+ 
+     QImage mask;
++    if (imageBound.isEmpty())
++        return mask;
+     if (!QImageIOHandler::allocateImage(imageBound.size(), QImage::Format_RGBA8888, &mask)) {
+         qCWarning(lcSvgDraw) << "The requested mask size is too big, ignoring";
+         return mask;
+@@ -845,9 +869,11 @@ QImage QSvgMask::createMask(QPainter *p, QSvgExtraStates &states, const QRectF &
+ 
+     for (int i=0; i < mask.height(); i++) {
+         QRgb *line = reinterpret_cast<QRgb *>(mask.scanLine(i));
+-        for (int j=0; j < mask.width(); j++) {
++        for (int j=0; j < imageBound.width(); j++) {
+             const qreal rC = 0.2125, gC = 0.7154, bC = 0.0721; //luminanceToAlpha times alpha following SVG 1.1
+-            int alpha = 255 - (qRed(line[j]) * rC + qGreen(line[j]) * gC + qBlue(line[j]) * bC) * qAlpha(line[j])/255.;
++            int alpha = 255;
++            if (line[j] != 0)
++                alpha -= (qRed(line[j]) * rC + qGreen(line[j]) * gC + qBlue(line[j]) * bC) * qAlpha(line[j])/255.;
+             line[j] = qRgba(0, 0, 0, alpha);
+         }
+     }
+diff --git a/src/svg/qsvgstructure_p.h b/src/svg/qsvgstructure_p.h
+index b92e5691..ebed420f 100644
+--- a/src/svg/qsvgstructure_p.h
++++ b/src/svg/qsvgstructure_p.h
+@@ -218,6 +218,7 @@ public:
+     void setSupported(bool supported);
+     bool supported() const;
+     QRectF filterRegion(const QRectF &itemBounds) const;
++    qreal sourceMargin(const QTransform &transform, const QRectF &itemBounds) const;
+ 
+     QSvgRectF rect() const { return m_rect; }
+     QtSvg::UnitTypes filterUnits() const { return m_filterUnits; }
+diff --git a/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp b/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp
+index 960787c7..9441e45e 100644
+--- a/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp
++++ b/tests/auto/qsvgrenderer/tst_qsvgrenderer.cpp
+@@ -2513,13 +2513,12 @@ void tst_QSvgRenderer::testFeGaussianBigDimensions()
+ {
+     QFETCH(const int, allocationLimit);
+ 
+-    // At 512 by 512, the buffer's size is 8MiB, because the buffer uses
+-    // 32 bytes per pixel for intermediate calculations.
+-    // The test is expected to log a warning when the allocation limit is below 8MB.
+-    QByteArray svgDoc(R"-(<svg width="50" height="50">
++    // At 1024 by 1024, the size of each buffer is 4MiB.
++    // The test is expected to log a warning when the allocation limit is below 4MB.
++    QByteArray svgDoc(R"-(<svg width="1024" height="1024">
+                          <defs>
+                          <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0"
+-                          width="512" height="512">
++                          width="1024" height="1024">
+                          <feGaussianBlur stdDeviation="1"/>
+                          </filter>
+                          </defs>
+@@ -2527,14 +2526,14 @@ void tst_QSvgRenderer::testFeGaussianBigDimensions()
+                          </svg>)-");
+ 
+     QImageReader::setAllocationLimit(allocationLimit);
+-    if (allocationLimit < 8) { // adjust limit when filter's actual memory consumption changes
++    if (allocationLimit < 4) { // adjust limit when filter's actual memory consumption changes
+         QTest::ignoreMessage(QtWarningMsg,
+-                             "\"The requested filter buffer is too big, ignoring\"");
++                             "The requested buffer size is too big, ignoring");
+     }
+ 
+     QSvgRenderer renderer(svgDoc);
+     QVERIFY(renderer.isValid());
+-    QImage image(50, 50, QImage::Format_ARGB32_Premultiplied);
++    QImage image(1024, 1024, QImage::Format_ARGB32_Premultiplied);
+     image.fill(Qt::white);
+ 
+     QPainter p;

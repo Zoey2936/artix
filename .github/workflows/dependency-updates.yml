@@ -25,6 +25,8 @@ jobs:
         include:
           - name: plasma-login-manager-dinit
             repo: github.com/KDE/plasma-login-manager
+          - name: qt6-svg
+            repo: github.com/qt/qtsvg
     steps:
       - uses: actions/checkout@v7.0.1
       - name: update ${{ matrix.name }} version
